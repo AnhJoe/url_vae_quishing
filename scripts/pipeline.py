@@ -1,0 +1,283 @@
+"""Stages of the ablation study (see src/experiments.py). Run from the repo root with the venv active:
+
+    python scripts/pipeline.py base_search|ablate|stack|semi|final|resplit|all [--quick]
+
+Every stage resumes: Ray searches restore from data/ray/, trained models load from data/artifacts/ablation*/, and the
+ledger (results/ablation*/ledger.json) records what each stage decided. Only `final` and `resplit` read test scores.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+
+from src import experiments as X  # noqa: E402
+from src.evaluate import save_scores  # noqa: E402
+from src.prepare_data import ITEMS_FILE, RESPLIT_FILE  # noqa: E402
+from src.scores import aggregate  # noqa: E402
+
+SEEDS = (0, 1, 2)
+
+
+def search_kw(quick: bool) -> dict:
+    return {"window": 2, "delta": 10.0, "max_trials": 2, "concurrency": 2} if quick else {}
+
+
+def fixed_base(quick: bool) -> dict:
+    return {"epochs": 2, "patience": 0} if quick else dict(X.BASE_FIXED)
+
+
+def stage_base_search(q: bool, L: X.Ledger, ray: Path) -> None:
+    from src.tune import run_search
+    if L.get("base_a"):
+        print("base_search: done", L.get("base_a"))
+        return
+    space = {**X.base_space(), "_quick": q, "_items": ITEMS_FILE, "_fixed": fixed_base(q), "_spec": {"col": X.OBJ_COL}}
+    best, df = run_search("base_a", X.benign_trainable, space, ray, points_to_evaluate=[X.BASE_START],
+                          max_t=fixed_base(q)["epochs"], grace=min(4, fixed_base(q)["epochs"]), **search_kw(q))
+    L.put("base_a", {"hp": X._hp(best), "fixed": fixed_base(q), "n_trials": int(len(df)),
+                     "best_objective": float(df["objective"].max())})
+    print("base_search:", L.get("base_a"))
+
+
+def stage_ablate(q: bool, L: X.Ledger, art: Path) -> None:
+    if L.get("ablate"):
+        print("ablate: done")
+        return
+    c = X.ctx(q)
+    a = L.get("base_a")
+    cfg = X.vae_cfg(a["hp"], **a["fixed"])
+    spec = X.ScoreSpec(X.OBJ_COL)
+    A = X.benign_run(c, art, "A", cfg, 0, spec)
+    y = c.y("val")
+    rows = []
+
+    def add(fix, variant, col, m, setting=None):
+        rows.append({"fix": fix, "variant": variant, "col": col, "setting": setting or {}, **m})
+
+    def rescore(model, **setting):
+        old = {k: getattr(model.cfg, k) for k in setting}
+        for k, v in setting.items():
+            setattr(model.cfg, k, v)
+        df = X.score_split(c, model, "val")
+        for k, v in old.items():
+            setattr(model.cfg, k, v)
+        return df
+
+    df = rescore(A)
+    base = X.metrics(y, df[X.OBJ_COL].to_numpy())
+    add("A", "base", X.OBJ_COL, base)
+    for col in X.score_columns(df):                                                    # B: aggregates, k = window = 8
+        add("B", "k8", col, X.metrics(y, df[col].to_numpy()), {"topk": 8, "window": 8})
+    for k in (4, 16):
+        d = rescore(A, topk=k, window=k)
+        for col in ("nll_topk", "nll_window"):
+            add("B", f"k{k}", col, X.metrics(y, d[col].to_numpy()), {"topk": k, "window": k})
+    for o in (2, 3, 4, 5, 6):                                                          # C: likelihood ratio vs n-gram
+        d = rescore(A, ngram_order=o)
+        for col in [k for k in d.columns if k.startswith("lr_")]:
+            add("C", f"order{o}", col, X.metrics(y, d[col].to_numpy()), {"ngram_order": o})
+        # the n-gram alone: a plain character language model with no latent (information only, never stacked)
+        t = c.T("val")
+        bg = torch.from_numpy(c.background(o, False, "val")).to(c.dev)
+        for col, v in aggregate(bg, t.lengths, t.host_span, 8, 8, "ngram_").items():
+            add("C0", f"order{o}", col, X.metrics(y, v.cpu().numpy()), {"ngram_order": o})
+    for fix, name, extra in (("D", "eos", {"eos": True}), ("G", "alpha0.5", {"domain_alpha": 0.5}),
+                             ("G", "alpha1", {"domain_alpha": 1.0})):                  # D and G: retrained
+        m = X.benign_run(c, art, f"A_{name}", X.vae_cfg(a["hp"], **a["fixed"], **extra), 0, spec)
+        add(fix, name, X.OBJ_COL, X.metrics(y, X.score_split(c, m, "val")[X.OBJ_COL].to_numpy()), extra)
+    bc = [r for r in rows if r["fix"] in ("B", "C")]
+    best_bc = max(bc, key=lambda r: r["objective"])
+    for col, setting in ((X.OBJ_COL, {}), (best_bc["col"], best_bc["setting"])):      # E: fusion with floor-B features
+        old = {k: getattr(A.cfg, k) for k in setting}
+        for k, v in setting.items():
+            setattr(A.cfg, k, v)
+        cal, val = X.score_split(c, A, "calib"), X.score_split(c, A, "val")
+        for k, v in old.items():
+            setattr(A.cfg, k, v)
+        add("E", f"fuse:{col}", col, X.metrics(y, X.fusion_scores(c, col, cal, val, "val")), {**setting, "fusion": True})
+    L.put("ablate", rows)
+    for r in rows:
+        print(f"{r['fix']:2s} {r['variant']:14s} {r['col']:20s} recall {r['recall']:.4f}  auroc {r['auroc']:.4f}  obj {r['objective']:.4f}")
+
+
+def decide_stack(L: X.Ledger) -> dict:
+    """Which fixes join the stack: each must beat its comparison by more than GAIN on the validation objective."""
+    rows = L.get("ablate")
+    base = next(r for r in rows if r["fix"] == "A")["objective"]
+    fixed = dict(L.get("base_a")["fixed"])
+    eos = next(r for r in rows if r["variant"] == "eos")
+    if eos["objective"] - base > X.GAIN:
+        fixed["eos"] = True
+    g = max((r for r in rows if r["fix"] == "G"), key=lambda r: r["objective"])
+    if g["objective"] - base > X.GAIN:
+        fixed["domain_alpha"] = g["setting"]["domain_alpha"]
+    bc = max((r for r in rows if r["fix"] in ("A", "B", "C")), key=lambda r: r["objective"])
+    col = bc["col"] if bc["objective"] - base > X.GAIN else X.OBJ_COL
+    if col != X.OBJ_COL:
+        fixed.update({k: v for k, v in bc["setting"].items() if k != "fusion"})
+    fuse = next(r for r in rows if r["fix"] == "E" and r["col"] == col)
+    plain = bc["objective"] if col != X.OBJ_COL else base
+    return {"fixed": fixed, "spec": {"col": col, "fusion": bool(fuse["objective"] - plain > X.GAIN)}}
+
+
+def stage_stack(q: bool, L: X.Ledger, ray: Path) -> None:
+    from src.tune import run_search
+    if L.get("stack"):
+        print("stack: done", L.get("stack"))
+        return
+    d = decide_stack(L)
+    print("stack decision:", d)
+    space = {**X.base_space(), "_quick": q, "_items": ITEMS_FILE, "_fixed": d["fixed"], "_spec": d["spec"]}
+    best, df = run_search("stack", X.benign_trainable, space, ray, points_to_evaluate=[L.get("base_a")["hp"]],
+                          max_t=d["fixed"]["epochs"], grace=min(4, d["fixed"]["epochs"]), **search_kw(q))
+    L.put("stack", {**d, "hp": X._hp(best), "n_trials": int(len(df)), "best_objective": float(df["objective"].max())})
+    print("stack:", L.get("stack"))
+
+
+def stack_cfg(L: X.Ledger):
+    s = L.get("stack")
+    return X.vae_cfg(s["hp"], **s["fixed"]), X.ScoreSpec(**s["spec"])
+
+
+BUDGETS_QUICK = ("100",)
+
+
+def budgets(q: bool):
+    from src.semi import BUDGETS
+    return BUDGETS_QUICK if q else tuple(X.budget_key(b) for b in BUDGETS)
+
+
+def stage_semi(q: bool, L: X.Ledger, art: Path, ray: Path) -> None:
+    from src.tune import run_search
+    c = X.ctx(q)
+    cfg, spec = stack_cfg(L)
+    X.benign_run(c, art, "stack", cfg, 0, spec)
+    ben_dir = str(art / "stack" / "seed0")
+    semi = L.get("semi", {})
+    for bk in budgets(q):
+        for M in ("S1", "S2", "S3", "S4", "ref"):
+            if semi.get(M, {}).get(bk):
+                continue
+            if M == "S1":
+                st, Xf = X.s1_fit(c, X.load_vae(Path(ben_dir), c.dev), bk, 0)
+                cv = f"capval@{bk}@0"
+                res = {"hp": {}, "best_objective": X.metrics(c.y(cv), st.score(Xf(cv)))["objective"]}
+            else:
+                space = {**X.semi_spaces()[M], "_quick": q, "_items": ITEMS_FILE, "_budget": bk, "_sample_seed": 0,
+                         "_benign_dir": ben_dir}
+                mt = 1 if q and X.SEMI_MAX_T[M] > 1 else X.SEMI_MAX_T[M]
+                best, df = run_search(f"{M}_{bk}", X.SEMI_TRAINABLES[M], space, ray, max_t=mt, grace=min(3, mt),
+                                      **search_kw(q))
+                res = {"hp": X._hp(best), "n_trials": int(len(df)), "best_objective": float(df["objective"].max())}
+            semi.setdefault(M, {})[bk] = res
+            L.put("semi", semi)
+            print(f"semi {M} budget {bk}: {res}")
+
+
+def _quiet(*_a, **_k):
+    return None
+
+
+def run_final(c: X.Ctx, res: Path, art: Path, L: X.Ledger, q: bool, seeds=SEEDS) -> None:
+    """Every finalist on every seed: validation and test scores written to `res`, then domain-bootstrap test metrics."""
+    from src.analysis import Analysis
+    from src.m2 import score_m2
+    from src.runner import run_floors, run_supervised, run_url_vae
+    from src.semi import generative_ratio
+    from src.supervised import SupervisedConfig, score_classifier
+    from src.url_vae import VAEConfig, score_vae
+
+    items = c.items
+    ids = items["item_id"].to_numpy()
+    seeds = seeds[:1] if q else seeds
+
+    def save(name, seed, scores: dict):
+        for k, split in (("val", "validation"), ("test", "test")):
+            save_scores(res, name, "score", seed, split, ids[c.mask(k)], scores[k])
+
+    def done(name, seed):
+        return all((res / name / "score" / f"seed{seed}" / f).exists() for f in ("validation.csv.gz", "test.csv.gz"))
+
+    run_floors(items, res, log=_quiet)
+    orig = VAEConfig(latent=32, **({"epochs": 2} if q else {}))
+    run_url_vae(items, res, art / "orig", orig, seeds, model_name="orig_vae", log=_quiet)
+    run_supervised(items, res, art / "orig", SupervisedConfig.matching(orig, **({"epochs": 1} if q else {})), seeds,
+                   model_name="orig_ref", log=_quiet)
+    a = L.get("base_a")
+    scfg, sspec = stack_cfg(L)
+    for seed in seeds:
+        for name, cfg, spec in (("A", X.vae_cfg(a["hp"], **a["fixed"]), X.ScoreSpec(X.OBJ_COL)), ("stack", scfg, sspec)):
+            if not done(name, seed):
+                model = X.benign_run(c, art, name, cfg, seed, spec)
+                X.save_benign_scores(c, res, name, seed, model, spec)
+        ben_dir = art / "stack" / f"seed{seed}"
+        ben = X.load_vae(ben_dir, c.dev)
+        for bk in budgets(q):
+            if not done(f"S1_{bk}", seed):
+                st, Xf = X.s1_fit(c, ben, bk, seed, seed)
+                save(f"S1_{bk}", seed, {k: st.score(Xf(k)) for k in ("val", "test")})
+            for M in ("S2", "S3", "S4", "ref"):
+                name = f"{M}_{bk}"
+                if done(name, seed):
+                    continue
+                config = {**L.get("semi")[M][bk]["hp"], "_quick": q, "_items": c.items_file, "_budget": bk,
+                          "_sample_seed": seed, "_seed": seed, "_benign_dir": str(ben_dir)}
+                model, last = X.SEMI_TRAINABLES[M](config, report=_quiet)
+                out = {}
+                for k in ("val", "test"):
+                    if M == "S2":
+                        gr = generative_ratio(X.score_split(c, ben, k), score_vae(model, c.T(k), c.dev))
+                        out[k] = gr[last["col"]].to_numpy()
+                    elif M == "S3":
+                        out[k] = X.score_split(c, model, k)[last["col"]].to_numpy()
+                    elif M == "S4":
+                        out[k] = score_m2(model, c.T(k), c.dev)
+                    else:
+                        out[k] = score_classifier(model, c.T(k), c.dev)
+                save(name, seed, out)
+                print(f"final {name} seed {seed}: capped-val objective {last['objective']:.4f}")
+    an = Analysis(res, items, n_boot=200 if q else 1000)
+    table = an.metrics_ci()
+    table.to_csv(res / "metrics_ci.csv", index=False)
+    print(table[["model", "score", "n_seeds", "auroc", "auroc_lo", "auroc_hi", "recall_at_1pct_fpr",
+                 "recall_at_1pct_fpr_lo", "recall_at_1pct_fpr_hi"]].round(4).to_string(index=False))
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("stage", choices=["base_search", "ablate", "stack", "semi", "final", "resplit", "all"])
+    p.add_argument("--quick", action="store_true")
+    a = p.parse_args()
+    q = a.quick
+    res, art, ray = X.dirs(q)
+    L = X.Ledger(res / "ledger.json")
+    stages = ["base_search", "ablate", "stack", "semi", "final", "resplit"] if a.stage == "all" else [a.stage]
+    for s in stages:
+        print(f"===== {s}", flush=True)
+        if s == "resplit" and not (ROOT / "data" / "processed" / RESPLIT_FILE).exists():
+            from src.prepare_data import run_resplit
+            run_resplit(ROOT)
+        if s == "base_search":
+            stage_base_search(q, L, ray)
+        elif s == "ablate":
+            stage_ablate(q, L, art)
+        elif s == "stack":
+            stage_stack(q, L, ray)
+        elif s == "semi":
+            stage_semi(q, L, art, ray)
+        elif s == "final":
+            run_final(X.ctx(q), res / "final", art, L, q)
+        else:
+            rres, rart, _ = X.dirs(q, RESPLIT_FILE)
+            run_final(X.ctx(q, RESPLIT_FILE), rres / "final", rart, L, q)
+
+
+if __name__ == "__main__":
+    main()

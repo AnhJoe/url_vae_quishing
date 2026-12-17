@@ -17,6 +17,20 @@ DEFAULT_FRACS = [0.70, 0.15, 0.15]
 DEFAULT_SEED = 0
 
 
+def random_grouped_split(groups, fracs=DEFAULT_FRACS, seed: int = DEFAULT_SEED) -> np.ndarray:
+    """Shuffle all groups jointly, then deal by cumulative row share, keeping groups intact."""
+    codes, uniq = pd.factorize(pd.Series(groups))
+    if not len(uniq):
+        return np.empty(0, dtype=int)
+    sizes = np.bincount(codes)
+    order = np.random.default_rng(seed).permutation(len(uniq))
+    split_of_group = np.empty(len(uniq), dtype=int)
+    split_of_group[order] = np.searchsorted(
+        np.cumsum(fracs)[:-1], np.cumsum(sizes[order]) / sizes.sum(), side="left"
+    )
+    return split_of_group[codes]
+
+
 def grouped_split(groups, fracs=DEFAULT_FRACS, seed: int = DEFAULT_SEED) -> np.ndarray:
     """Return a split id (0 = train, 1 = validation, 2 = test) for every row, keeping each group in one split.
 

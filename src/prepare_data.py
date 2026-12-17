@@ -58,9 +58,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from src.splits import DEFAULT_FRACS, DEFAULT_SEED, SPLIT_NAMES, grouped_split
+from src.splits import DEFAULT_FRACS, DEFAULT_SEED, SPLIT_NAMES, grouped_split, random_grouped_split
 
 ITEMS_FILE = "items.csv.gz"
+RESPLIT_FILE = "items_resplit.csv.gz"
 MAX_URL_LEN = 256                                             # decided in 1_eda.ipynb section 6
 URL_LEN_EDGES = [0, 32, 64, 128, MAX_URL_LEN, np.inf]
 URL_LEN_LABELS = ["1-32", "33-64", "65-128", "129-256", ">256"]
@@ -71,9 +72,10 @@ ITEM_COLUMNS = ["item_id", "cls", "label", "index", "url", "split", "domain", "h
                 "n_host_labels", "path_len", "digit_ratio"]
 
 
-def load_items(proc_dir: Path | str, split: str | None = None, cls: str | None = None) -> pd.DataFrame:
-    """Read items.csv.gz and optionally keep one split or one class. Text columns keep empty strings instead of NaN."""
-    t = pd.read_csv(Path(proc_dir) / ITEMS_FILE, keep_default_na=False,
+def load_items(proc_dir: Path | str, split: str | None = None, cls: str | None = None,
+               file: str = ITEMS_FILE) -> pd.DataFrame:
+    """Read an items table and optionally keep one split or class. Empty text stays empty instead of NaN."""
+    t = pd.read_csv(Path(proc_dir) / file, keep_default_na=False,
                     dtype={c: "string" for c in STRING_COLUMNS} | {c: "bool" for c in BOOL_COLUMNS})
     for c in STRING_COLUMNS:
         t[c] = t[c].astype(object)
@@ -96,6 +98,13 @@ def build_items(manifest: pd.DataFrame, fracs=DEFAULT_FRACS, seed: int = DEFAULT
     rows["url_len_bin"] = pd.cut(rows["url_len"], URL_LEN_EDGES, labels=URL_LEN_LABELS).astype(object)
     rows["truncated"] = rows["url_len"] > MAX_URL_LEN
     return rows[ITEM_COLUMNS]
+
+
+def build_resplit_items(items: pd.DataFrame, seed: int = 0) -> pd.DataFrame:
+    """Keep all rows and columns, assigning whole domains jointly across both classes."""
+    split_ids = random_grouped_split(items["domain"], seed=seed)
+    return items.assign(split=pd.Series(np.asarray(SPLIT_NAMES)[split_ids], index=items.index,
+                                        dtype=items["split"].dtype))
 
 
 def check_items(items: pd.DataFrame) -> dict:
@@ -163,6 +172,17 @@ def run_items(root: Path) -> None:
     (proc / "items_summary.json").write_text(json.dumps(summary, indent=2))
     print(f"saved {proc / ITEMS_FILE}: {len(items):,} items, data version {summary['data_version']}")
     print("saved", proc / "items_summary.json")
+
+
+def run_resplit(root: Path) -> None:
+    """Write the random domain-grouped sensitivity split without changing the headline table."""
+    proc = Path(root) / "data" / "processed"
+    items = build_resplit_items(load_items(proc))
+    counts = check_items(items)
+    assert (items.groupby("domain")["split"].nunique() == 1).all()
+    items.to_csv(proc / RESPLIT_FILE, index=False)
+    print(f"saved {proc / RESPLIT_FILE}: {len(items):,} items, data version {data_version(items)}")
+    print(json.dumps(counts, indent=2))
 
 
 def main() -> None:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -56,6 +57,19 @@ class Encoded:
     """Every URL of an items table as ids, in the row order of that table."""
     ids: np.ndarray        # uint8, shape (n, 256)
     lengths: np.ndarray    # int64, number of real characters (1 to 256)
+    host_span: np.ndarray  # int16 (n, 2), clipped [start, end) host positions
+
+
+def host_spans(urls) -> np.ndarray:
+    """Locate the host, excluding scheme and userinfo, within each truncated URL."""
+    spans = []
+    for url in urls:
+        scheme = url.find("://")
+        start = scheme + 3 if scheme >= 0 else 0
+        end = min((p for ch in "/?#" if (p := url.find(ch, start)) >= 0), default=len(url))
+        start = url.rfind("@", start, end) + 1 if "@" in url[start:end] else start
+        spans.append((min(start, MAX_URL_LEN), min(end, MAX_URL_LEN)))
+    return np.asarray(spans, dtype=np.int16).reshape(-1, 2)
 
 
 def encode_items(items: pd.DataFrame) -> Encoded:
@@ -64,7 +78,22 @@ def encode_items(items: pd.DataFrame) -> Encoded:
     lengths = (ids != PAD_ID).sum(axis=1).astype(np.int64)
     if len(lengths) and lengths.min() < 1:
         raise ValueError("an empty URL reached the model input")
-    return Encoded(ids=ids, lengths=lengths)
+    return Encoded(ids=ids, lengths=lengths, host_span=host_spans(items["url"]))
+
+
+def encode_items_cached(items: pd.DataFrame, cache_dir: Path | str) -> Encoded:
+    """Reuse a row-aligned encoding keyed by the prepared items' data version."""
+    from src.prepare_data import data_version
+
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = cache_dir / f"encoded_{data_version(items)}.npz"
+    if path.exists():
+        with np.load(path) as saved:
+            return Encoded(ids=saved["ids"], lengths=saved["lengths"], host_span=saved["host_span"])
+    enc = encode_items(items)
+    np.savez(path, ids=enc.ids, lengths=enc.lengths, host_span=enc.host_span)
+    return enc
 
 
 @dataclass
@@ -74,6 +103,8 @@ class Tensors:
     lengths: torch.Tensor    # int64 (n,), on the device
     labels: np.ndarray       # int (n,)
     item_id: np.ndarray      # int (n,)
+    host_span: torch.Tensor | None = None
+    weight: torch.Tensor | None = None
 
     def __len__(self) -> int:
         return int(self.ids.shape[0])
@@ -83,7 +114,31 @@ def to_tensors(items: pd.DataFrame, enc: Encoded, mask, device: torch.device) ->
     """The rows of `items` where `mask` is true (a boolean array over the rows), as tensors on the device."""
     m = np.asarray(mask, dtype=bool)
     return Tensors(ids=torch.from_numpy(enc.ids[m]).to(device), lengths=torch.from_numpy(enc.lengths[m]).to(device),
-                   labels=items["label"].to_numpy()[m], item_id=items["item_id"].to_numpy()[m])
+                   labels=items["label"].to_numpy()[m], item_id=items["item_id"].to_numpy()[m],
+                   host_span=torch.from_numpy(enc.host_span[m]).to(device=device, dtype=torch.int64))
+
+
+def subset(t: Tensors, mask: np.ndarray) -> Tensors:
+    """Subset every field using the same boolean row mask."""
+    mask = np.asarray(mask, dtype=bool)
+    sel = torch.from_numpy(mask).to(t.ids.device)
+    return Tensors(t.ids[sel], t.lengths[sel], t.labels[mask], t.item_id[mask],
+                   None if t.host_span is None else t.host_span[sel],
+                   None if t.weight is None else t.weight[sel])
+
+
+def concat(a: Tensors, b: Tensors) -> Tensors:
+    """Join row-aligned tensors, treating missing weights as uniform and missing hosts as the whole URL."""
+    span = None
+    if a.host_span is not None or b.host_span is not None:
+        span = torch.cat([t.host_span if t.host_span is not None else torch.stack((torch.zeros_like(t.lengths), t.lengths), 1)
+                          for t in (a, b)])
+    weight = None
+    if a.weight is not None or b.weight is not None:
+        weight = torch.cat([t.weight if t.weight is not None else torch.ones(len(t), device=t.ids.device)
+                            for t in (a, b)])
+    return Tensors(torch.cat((a.ids, b.ids)), torch.cat((a.lengths, b.lengths)),
+                   np.concatenate((a.labels, b.labels)), np.concatenate((a.item_id, b.item_id)), span, weight)
 
 
 def batch_slices(n: int, batch_size: int, order: np.ndarray | torch.Tensor | None = None):
@@ -131,17 +186,19 @@ class CharGRUEncoder(nn.Module):
     packed with its true length, so the padding never reaches the GRU.
     """
 
-    def __init__(self, emb_dim: int = 64, hidden: int = 256, bidirectional: bool = True):
+    def __init__(self, emb_dim: int = 64, hidden: int = 256, bidirectional: bool = True, layers: int = 1):
         super().__init__()
         self.embedding = nn.Embedding(VOCAB_SIZE, emb_dim, padding_idx=PAD_ID)
-        self.gru = nn.GRU(emb_dim, hidden, batch_first=True, bidirectional=bidirectional)
+        self.gru = nn.GRU(emb_dim, hidden, batch_first=True, bidirectional=bidirectional, num_layers=layers)
         self.out_dim = hidden * (2 if bidirectional else 1)
 
     def forward(self, ids: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         packed = pack_padded_sequence(self.embedding(ids), lengths.cpu(), batch_first=True, enforce_sorted=False)
-        _, h = self.gru(packed)                                   # (directions, batch, hidden)
-        return h.transpose(0, 1).reshape(ids.shape[0], -1)
+        _, h = self.gru(packed)                                   # (layers * directions, batch, hidden)
+        h = h.view(self.gru.num_layers, 2 if self.gru.bidirectional else 1, ids.shape[0], self.gru.hidden_size)
+        return h[-1].transpose(0, 1).reshape(ids.shape[0], -1)
 
 
-__all__ = ["set_seed", "get_device", "Encoded", "encode_items", "Tensors", "to_tensors", "batch_slices", "trim",
+__all__ = ["set_seed", "get_device", "Encoded", "encode_items", "encode_items_cached", "host_spans", "Tensors",
+           "to_tensors", "subset", "concat", "batch_slices", "trim",
            "CharGRUEncoder", "MAX_URL_LEN"]
