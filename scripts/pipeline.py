@@ -26,7 +26,7 @@ SEEDS = (0, 1, 2)
 
 
 def search_kw(quick: bool) -> dict:
-    return {"window": 2, "delta": 10.0, "max_trials": 2, "concurrency": 2} if quick else {}
+    return ({"window": 2, "delta": 10.0, "max_trials": 2} if quick else {}) | {"concurrency": 2, "gpu_per_trial": 0.5}
 
 
 def fixed_base(quick: bool) -> dict:
@@ -38,7 +38,7 @@ def stage_base_search(q: bool, L: X.Ledger, ray: Path) -> None:
     if L.get("base_a"):
         print("base_search: done", L.get("base_a"))
         return
-    space = {**X.base_space(), "_quick": q, "_items": ITEMS_FILE, "_fixed": fixed_base(q), "_spec": {"col": X.OBJ_COL}}
+    space = {**X.base_space(), "_quick": q, "_items": ITEMS_FILE, "_gpu_frac": X.TRIAL_GPU_FRACTION, "_fixed": fixed_base(q), "_spec": {"col": X.OBJ_COL}}
     best, df = run_search("base_a", X.benign_trainable, space, ray, points_to_evaluate=[X.BASE_START],
                           max_t=fixed_base(q)["epochs"], grace=min(4, fixed_base(q)["epochs"]), **search_kw(q))
     L.put("base_a", {"hp": X._hp(best), "fixed": fixed_base(q), "n_trials": int(len(df)),
@@ -134,7 +134,7 @@ def stage_stack(q: bool, L: X.Ledger, ray: Path) -> None:
         return
     d = decide_stack(L)
     print("stack decision:", d)
-    space = {**X.base_space(), "_quick": q, "_items": ITEMS_FILE, "_fixed": d["fixed"], "_spec": d["spec"]}
+    space = {**X.base_space(), "_quick": q, "_items": ITEMS_FILE, "_gpu_frac": X.TRIAL_GPU_FRACTION, "_fixed": d["fixed"], "_spec": d["spec"]}
     best, df = run_search("stack", X.benign_trainable, space, ray, points_to_evaluate=[L.get("base_a")["hp"]],
                           max_t=d["fixed"]["epochs"], grace=min(4, d["fixed"]["epochs"]), **search_kw(q))
     L.put("stack", {**d, "hp": X._hp(best), "n_trials": int(len(df)), "best_objective": float(df["objective"].max())})
@@ -154,31 +154,44 @@ def budgets(q: bool):
     return BUDGETS_QUICK if q else tuple(X.budget_key(b) for b in BUDGETS)
 
 
+def shared_benign(c: X.Ctx, art: Path, L: X.Ledger, unit: str, name: str, cfg, seed: int, spec) -> "X.URLVAE":
+    """A benign model that either Spark may train: the claimer trains it, the other waits for the saved file."""
+    path = art / name / f"seed{seed}" / "model.pt"
+    if not path.exists() and not L.claim(unit):
+        X.wait_for(path.exists, f"{name} seed {seed}")
+    return X.benign_run(c, art, name, cfg, seed, spec)
+
+
+SEMI_METHODS = ("S1", "S2", "S3", "S4", "ref")
+
+
 def stage_semi(q: bool, L: X.Ledger, art: Path, ray: Path) -> None:
+    """One search per (method, budget). Both Sparks run this stage and split the searches by claims in the ledger."""
     from src.tune import run_search
     c = X.ctx(q)
     cfg, spec = stack_cfg(L)
-    X.benign_run(c, art, "stack", cfg, 0, spec)
+    shared_benign(c, art, L, "train:stack:0", "stack", cfg, 0, spec)
     ben_dir = str(art / "stack" / "seed0")
-    semi = L.get("semi", {})
-    for bk in budgets(q):
-        for M in ("S1", "S2", "S3", "S4", "ref"):
-            if semi.get(M, {}).get(bk):
-                continue
-            if M == "S1":
-                st, Xf = X.s1_fit(c, X.load_vae(Path(ben_dir), c.dev), bk, 0)
-                cv = f"capval@{bk}@0"
-                res = {"hp": {}, "best_objective": X.metrics(c.y(cv), st.score(Xf(cv)))["objective"]}
-            else:
-                space = {**X.semi_spaces()[M], "_quick": q, "_items": ITEMS_FILE, "_budget": bk, "_sample_seed": 0,
-                         "_benign_dir": ben_dir}
-                mt = 1 if q and X.SEMI_MAX_T[M] > 1 else X.SEMI_MAX_T[M]
-                best, df = run_search(f"{M}_{bk}", X.SEMI_TRAINABLES[M], space, ray, max_t=mt, grace=min(3, mt),
-                                      **search_kw(q))
-                res = {"hp": X._hp(best), "n_trials": int(len(df)), "best_objective": float(df["objective"].max())}
-            semi.setdefault(M, {})[bk] = res
-            L.put("semi", semi)
-            print(f"semi {M} budget {bk}: {res}")
+    todo = [(M, bk) for bk in budgets(q) for M in SEMI_METHODS]
+    for M, bk in todo:
+        if L.get_in(["semi", M, bk]) or not L.claim(f"semi:{M}:{bk}"):
+            continue
+        if M == "S1":
+            st, Xf = X.s1_fit(c, X.load_vae(Path(ben_dir), c.dev), bk, 0)
+            cv = f"capval@{bk}@0"
+            res = {"hp": {}, "best_objective": X.metrics(c.y(cv), st.score(Xf(cv)))["objective"]}
+        else:
+            torch.cuda.empty_cache()
+            space = {**X.semi_spaces()[M], "_quick": q, "_items": ITEMS_FILE, "_gpu_frac": X.TRIAL_GPU_FRACTION,
+                     "_budget": bk, "_sample_seed": 0, "_benign_dir": ben_dir}
+            mt = 1 if q and X.SEMI_MAX_T[M] > 1 else X.SEMI_MAX_T[M]
+            best, df = run_search(f"{M}_{bk}", X.SEMI_TRAINABLES[M], space, ray, max_t=mt, grace=min(3, mt),
+                                  **search_kw(q))
+            res = {"hp": X._hp(best), "n_trials": int(len(df)), "best_objective": float(df["objective"].max()),
+                   "host": L.host}
+        L.put_in(["semi", M, bk], res)
+        print(f"semi {M} budget {bk}: {res}", flush=True)
+    X.wait_for(lambda: all(L.get_in(["semi", M, bk]) for M, bk in todo), "the remaining semi-supervised searches")
 
 
 def _quiet(*_a, **_k):
@@ -186,7 +199,8 @@ def _quiet(*_a, **_k):
 
 
 def run_final(c: X.Ctx, res: Path, art: Path, L: X.Ledger, q: bool, seeds=SEEDS) -> None:
-    """Every finalist on every seed: validation and test scores written to `res`, then domain-bootstrap test metrics."""
+    """Every finalist on every seed: validation and test scores written to `res`, then domain-bootstrap test metrics.
+    Both Sparks run this; each unit (model x seed) goes to whichever claims it first."""
     from src.analysis import Analysis
     from src.m2 import score_m2
     from src.runner import run_floors, run_supervised, run_url_vae
@@ -197,37 +211,47 @@ def run_final(c: X.Ctx, res: Path, art: Path, L: X.Ledger, q: bool, seeds=SEEDS)
     items = c.items
     ids = items["item_id"].to_numpy()
     seeds = seeds[:1] if q else seeds
+    tag = str(res.relative_to(ROOT))
+    units = []
 
     def save(name, seed, scores: dict):
         for k, split in (("val", "validation"), ("test", "test")):
             save_scores(res, name, "score", seed, split, ids[c.mask(k)], scores[k])
 
-    def done(name, seed):
-        return all((res / name / "score" / f"seed{seed}" / f).exists() for f in ("validation.csv.gz", "test.csv.gz"))
+    def take(unit) -> bool:
+        units.append(unit)
+        return not L.done(unit) and L.claim(unit)
 
-    run_floors(items, res, log=_quiet)
-    orig = VAEConfig(latent=32, **({"epochs": 2} if q else {}))
-    run_url_vae(items, res, art / "orig", orig, seeds, model_name="orig_vae", log=_quiet)
-    run_supervised(items, res, art / "orig", SupervisedConfig.matching(orig, **({"epochs": 1} if q else {})), seeds,
-                   model_name="orig_ref", log=_quiet)
+    if take(f"{tag}:orig"):
+        run_floors(items, res, log=_quiet)
+        orig = VAEConfig(latent=32, **({"epochs": 2} if q else {}))
+        run_url_vae(items, res, art / "orig", orig, seeds, model_name="orig_vae", log=_quiet)
+        run_supervised(items, res, art / "orig", SupervisedConfig.matching(orig, **({"epochs": 1} if q else {})),
+                       seeds, model_name="orig_ref", log=_quiet)
+        L.mark_done(f"{tag}:orig")
     a = L.get("base_a")
     scfg, sspec = stack_cfg(L)
     for seed in seeds:
         for name, cfg, spec in (("A", X.vae_cfg(a["hp"], **a["fixed"]), X.ScoreSpec(X.OBJ_COL)), ("stack", scfg, sspec)):
-            if not done(name, seed):
-                model = X.benign_run(c, art, name, cfg, seed, spec)
+            unit = f"{tag}:{name}:{seed}"
+            if take(unit):
+                model = shared_benign(c, art, L, f"train:{art.name}:{name}:{seed}", name, cfg, seed, spec)
                 X.save_benign_scores(c, res, name, seed, model, spec)
+                L.mark_done(unit)
         ben_dir = art / "stack" / f"seed{seed}"
-        ben = X.load_vae(ben_dir, c.dev)
         for bk in budgets(q):
-            if not done(f"S1_{bk}", seed):
-                st, Xf = X.s1_fit(c, ben, bk, seed, seed)
-                save(f"S1_{bk}", seed, {k: st.score(Xf(k)) for k in ("val", "test")})
-            for M in ("S2", "S3", "S4", "ref"):
-                name = f"{M}_{bk}"
-                if done(name, seed):
+            for M in SEMI_METHODS:
+                name, unit = f"{M}_{bk}", f"{tag}:{M}_{bk}:{seed}"
+                if not take(unit):
                     continue
-                config = {**L.get("semi")[M][bk]["hp"], "_quick": q, "_items": c.items_file, "_budget": bk,
+                X.wait_for((ben_dir / "model.pt").exists, f"stack seed {seed}")
+                ben = X.load_vae(ben_dir, c.dev)
+                if M == "S1":
+                    st, Xf = X.s1_fit(c, ben, bk, seed, seed)
+                    save(name, seed, {k: st.score(Xf(k)) for k in ("val", "test")})
+                    L.mark_done(unit)
+                    continue
+                config = {**L.get_in(["semi", M, bk])["hp"], "_quick": q, "_items": c.items_file, "_budget": bk,
                           "_sample_seed": seed, "_seed": seed, "_benign_dir": str(ben_dir)}
                 model, last = X.SEMI_TRAINABLES[M](config, report=_quiet)
                 out = {}
@@ -242,7 +266,13 @@ def run_final(c: X.Ctx, res: Path, art: Path, L: X.Ledger, q: bool, seeds=SEEDS)
                     else:
                         out[k] = score_classifier(model, c.T(k), c.dev)
                 save(name, seed, out)
-                print(f"final {name} seed {seed}: capped-val objective {last['objective']:.4f}")
+                L.mark_done(unit)
+                print(f"{tag} {name} seed {seed}: capped-val objective {last['objective']:.4f}", flush=True)
+                del model
+                torch.cuda.empty_cache()
+    X.wait_for(lambda: all(L.done(u) for u in units), f"the remaining {tag} runs")
+    if not L.claim(f"{tag}:analysis"):
+        return
     an = Analysis(res, items, n_boot=200 if q else 1000)
     table = an.metrics_ci()
     table.to_csv(res / "metrics_ci.csv", index=False)
@@ -252,13 +282,16 @@ def run_final(c: X.Ctx, res: Path, art: Path, L: X.Ledger, q: bool, seeds=SEEDS)
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("stage", choices=["base_search", "ablate", "stack", "semi", "final", "resplit", "all"])
+    p.add_argument("stage", choices=["base_search", "ablate", "stack", "semi", "final", "resplit", "all", "worker"])
     p.add_argument("--quick", action="store_true")
     a = p.parse_args()
     q = a.quick
     res, art, ray = X.dirs(q)
     L = X.Ledger(res / "ledger.json")
-    stages = ["base_search", "ablate", "stack", "semi", "final", "resplit"] if a.stage == "all" else [a.stage]
+    stages = {"all": ["base_search", "ablate", "stack", "semi", "final", "resplit"],
+              "worker": ["semi", "final", "resplit"]}.get(a.stage, [a.stage])
+    if a.stage == "worker":                          # second Spark: help from the semi-supervised stage onwards
+        X.wait_for(lambda: L.get("stack"), "the stack search to finish", every=300)
     for s in stages:
         print(f"===== {s}", flush=True)
         if s == "resplit" and not (ROOT / "data" / "processed" / RESPLIT_FILE).exists():

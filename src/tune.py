@@ -45,6 +45,24 @@ class PlateauStopper(tune.Stopper, tune.Callback):
         previous = self._best_history[-1] if self._best_history else -math.inf
         self._best_history.append(max(previous, self._trial_best[trial_id]))
 
+    def on_step_begin(self, iteration, trials, **info):
+        # A restored experiment unpickles this object as it was when the search started (empty history), so the
+        # plateau window would restart from zero. Rebuild it once from the trials that already finished.
+        if getattr(self, "_seeded", False):
+            return
+        self._seeded = True
+        sign = 1 if self.mode == "max" else -1
+        done = [t for t in trials if t.status == "TERMINATED" and t.trial_id not in self._completed]
+        for t in sorted(done, key=lambda t: (t.last_result or {}).get("timestamp", 0)):
+            best = (t.metric_analysis or {}).get(self.metric, {}).get(self.mode)
+            if best is None or not math.isfinite(best):
+                continue
+            self._trial_best[t.trial_id] = max(self._trial_best.get(t.trial_id, -math.inf), sign * best)
+            self._complete(t.trial_id)
+        if self._best_history:
+            print(f"PlateauStopper: history rebuilt from {len(self._best_history)} finished trials, "
+                  f"best {sign * self._best_history[-1]:.4f}", flush=True)
+
     def on_trial_complete(self, iteration, trials, trial, **info):
         # ASHA marks pruned trials done after the stopper sees their final report.
         self._complete(trial.trial_id)

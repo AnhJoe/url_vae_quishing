@@ -7,9 +7,16 @@ so the frozen results are never touched. Progress is kept in <results>/ledger.js
 """
 from __future__ import annotations
 
+import fcntl
 import functools
 import json
 import os
+import socket
+import time
+from contextlib import contextmanager
+
+# variable sequence lengths fragment the caching allocator badly (65 GB reserved for 20 GB used); must precede CUDA init
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -44,19 +51,78 @@ def dirs(quick: bool, items_file: str = ITEMS_FILE) -> tuple[Path, Path, Path]:
 # Ledger
 # ----------------------------------------------------------------------------------------------------------------------
 class Ledger:
+    """JSON ledger shared by the two Sparks over NFS: every read goes to disk, every write happens under a file lock.
+    `claim(unit)` hands a unit of work to the first host that asks; a restarted host takes its own claims back."""
+
     def __init__(self, path: Path):
         self.path = path
-        self.data = json.loads(path.read_text()) if path.exists() else {}
+        self.lock = path.with_suffix(".lock")
+        self.host = socket.gethostname()
+
+    def _read(self) -> dict:
+        return json.loads(self.path.read_text()) if self.path.exists() else {}
+
+    @contextmanager
+    def _locked(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.lock, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                data = self._read()
+                yield data
+                tmp = self.path.with_suffix(f".{self.host}.tmp")
+                tmp.write_text(json.dumps(data, indent=2, default=float))
+                tmp.replace(self.path)
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+    @property
+    def data(self) -> dict:
+        return self._read()
 
     def get(self, key, default=None):
-        return self.data.get(key, default)
+        return self._read().get(key, default)
 
     def put(self, key, value) -> None:
-        self.data[key] = value
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, indent=2, default=float))
-        tmp.replace(self.path)
+        with self._locked() as d:
+            d[key] = value
+
+    def put_in(self, keys: list[str], value) -> None:
+        with self._locked() as d:
+            node = d
+            for k in keys[:-1]:
+                node = node.setdefault(k, {})
+            node[keys[-1]] = value
+
+    def get_in(self, keys: list[str], default=None):
+        node = self._read()
+        for k in keys:
+            if not isinstance(node, dict) or k not in node:
+                return default
+            node = node[k]
+        return node
+
+    def claim(self, unit: str) -> bool:
+        with self._locked() as d:
+            owner = d.setdefault("claims", {}).get(unit)
+            if owner not in (None, self.host):
+                return False
+            d["claims"][unit] = self.host
+            return True
+
+    def done(self, unit: str) -> bool:
+        return bool(self.get_in(["done", unit]))
+
+    def mark_done(self, unit: str) -> None:
+        self.put_in(["done", unit], True)
+
+
+def wait_for(cond, what: str, every: int = 60, log=print) -> None:
+    """Block until cond() is true (work another Spark claimed)."""
+    if not cond():
+        log(f"waiting for {what} (claimed by the other Spark)", flush=True)
+        while not cond():
+            time.sleep(every)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -140,8 +206,14 @@ def ctx(quick: bool = False, items_file: str = ITEMS_FILE) -> Ctx:
     return c
 
 
+TRIAL_GPU_FRACTION = 0.35      # GPU and system memory are one pool on the GB10: two trials must leave room for the OS
+
+
 def _ctx_of(config: dict) -> Ctx:
-    return ctx(bool(config.get("_quick", False)), config.get("_items", ITEMS_FILE))
+    c = ctx(bool(config.get("_quick", False)), config.get("_items", ITEMS_FILE))
+    if "_gpu_frac" in config and c.dev.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(float(config["_gpu_frac"]))
+    return c
 
 
 def _hp(config: dict) -> dict:
