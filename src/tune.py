@@ -1,8 +1,11 @@
 """Validation-only Ray Tune searches with experiment-level plateau stopping."""
 from __future__ import annotations
 
+import fcntl
 import json
 import math
+import os
+import socket
 from pathlib import Path
 from typing import Callable
 
@@ -38,12 +41,37 @@ class PlateauStopper(tune.Stopper, tune.Callback):
             self._complete(trial_id)
         return False
 
+    # When PLATEAU_SHARED_LOG names a file (set by run_search), finished trials of every host searching the same
+    # space are appended to it and the window counts them all, so two Sparks share one stopping rule.
     def _complete(self, trial_id):
         if trial_id in self._completed or trial_id not in self._trial_best:
             return
         self._completed.add(trial_id)
+        log = os.environ.get("PLATEAU_SHARED_LOG")
+        if log:
+            with open(log, "a") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                f.write(json.dumps({"id": f"{socket.gethostname()}:{trial_id}", "best": self._trial_best[trial_id]}) + "\n")
+                fcntl.flock(f, fcntl.LOCK_UN)
+            return
         previous = self._best_history[-1] if self._best_history else -math.inf
         self._best_history.append(max(previous, self._trial_best[trial_id]))
+
+    def history(self) -> list[float]:
+        log = os.environ.get("PLATEAU_SHARED_LOG")
+        if not log:
+            return self._best_history
+        if not os.path.exists(log):
+            return []
+        seen, out, best = set(), [], -math.inf
+        with open(log) as f:
+            for line in f:
+                r = json.loads(line)
+                if r["id"] not in seen:
+                    seen.add(r["id"])
+                    best = max(best, r["best"])
+                    out.append(best)
+        return out
 
     def on_step_begin(self, iteration, trials, **info):
         # A restored experiment unpickles this object as it was when the search started (empty history), so the
@@ -59,25 +87,28 @@ class PlateauStopper(tune.Stopper, tune.Callback):
                 continue
             self._trial_best[t.trial_id] = max(self._trial_best.get(t.trial_id, -math.inf), sign * best)
             self._complete(t.trial_id)
-        if self._best_history:
-            print(f"PlateauStopper: history rebuilt from {len(self._best_history)} finished trials, "
-                  f"best {sign * self._best_history[-1]:.4f}", flush=True)
+        h = self.history()
+        if h:
+            print(f"PlateauStopper: {len(h)} finished trials in the window history, best {sign * h[-1]:.4f}", flush=True)
 
     def on_trial_complete(self, iteration, trials, trial, **info):
         # ASHA marks pruned trials done after the stopper sees their final report.
         self._complete(trial.trial_id)
 
     def stop_all(self):
-        return (len(self._best_history) >= self.window
-                and self._best_history[-1] - self._best_history[-self.window] < self.delta)
+        h = self.history()
+        return len(h) >= self.window and h[-1] - h[-self.window] < self.delta
 
 
 def run_search(name: str, trainable: Callable[[dict], None], space: dict, storage: Path | str,
                metric: str = "objective", mode: str = "max", concurrency: int = 4, gpu_per_trial: float = 0.25,
                max_t: int = 60, grace: int = 4, window: int = 40, delta: float = 0.005,
-               points_to_evaluate: list[dict] | None = None, max_trials: int = 10_000) -> tuple[dict, pd.DataFrame]:
+               points_to_evaluate: list[dict] | None = None, max_trials: int = 10_000,
+               evaluated_rewards: list[float] | None = None, seed: int = 0,
+               shared_log: Path | str | None = None) -> tuple[dict, pd.DataFrame]:
     """Run or restore a search; choose the best successful trial's best reported iteration."""
     storage = Path(storage).resolve()
+    storage.mkdir(parents=True, exist_ok=True)      # both Sparks share it over NFS; Ray's own create races there
     path = storage / name
     if not ray.is_initialized():
         ray.init(num_gpus=1, runtime_env={"env_vars": {"PYTHONPATH": str(Path(__file__).resolve().parents[1])}})
@@ -86,7 +117,8 @@ def run_search(name: str, trainable: Callable[[dict], None], space: dict, storag
         tuner = tune.Tuner.restore(str(path), trainable=trainable, resume_errored=True)
     else:
         stopper = PlateauStopper(metric, mode, window, delta)
-        search = OptunaSearch(metric=metric, mode=mode, seed=0, points_to_evaluate=points_to_evaluate)
+        search = OptunaSearch(metric=metric, mode=mode, seed=seed, points_to_evaluate=points_to_evaluate,
+                              evaluated_rewards=evaluated_rewards)
         tuner = tune.Tuner(
             trainable,
             param_space=space,
@@ -99,7 +131,12 @@ def run_search(name: str, trainable: Callable[[dict], None], space: dict, storag
             run_config=RunConfig(name=name, storage_path=str(storage), stop=stopper, callbacks=[stopper],
                                  failure_config=FailureConfig(max_failures=1)),
         )
-    results = tuner.fit()
+    if shared_log:
+        os.environ["PLATEAU_SHARED_LOG"] = str(shared_log)
+    try:
+        results = tuner.fit()
+    finally:
+        os.environ.pop("PLATEAU_SHARED_LOG", None)
     frame = results.get_dataframe(filter_metric=metric, filter_mode=mode)
     reported = set(frame.get("trial_id", []))
     missing = [{"trial_id": result.metrics.get("trial_id"), "logdir": result.path, metric: math.nan,

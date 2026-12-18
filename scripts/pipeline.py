@@ -33,17 +33,78 @@ def fixed_base(quick: bool) -> dict:
     return {"epochs": 2, "patience": 0} if quick else dict(X.BASE_FIXED)
 
 
-def stage_base_search(q: bool, L: X.Ledger, ray: Path) -> None:
+def _trials(ray: Path, name: str) -> tuple[list[dict], list[float]]:
+    """(configs, best objective) of every trial of a search that reported at least once, for warm starts."""
+    import json
+    configs, rewards = [], []
+    for d in sorted((ray / name).glob("*/result.json")):
+        rows = [json.loads(line) for line in d.read_text().splitlines() if line.strip()]
+        vals = [r["objective"] for r in rows if r.get("objective") is not None]
+        if vals:
+            configs.append(X._hp(json.loads((d.parent / "params.json").read_text())))
+            rewards.append(max(vals))
+    return configs, rewards
+
+
+def shared_search(L: X.Ledger, ray: Path, name: str, trainable, space: dict, start: dict, helper: bool, **kw):
+    """One search space worked by both Sparks: waffle runs `name`, boysen runs `name@<host>` warm-started with
+    waffle's finished trials, and one plateau rule counts the finished trials of both (a shared log).
+    The primary returns the better best config of the two; the helper returns None."""
+    import json
     from src.tune import run_search
+    log = ray / f"{name}.plateau.jsonl"
+    if helper:
+        configs, rewards = _trials(ray, name)
+        L.put_in(["search_helpers", name], L.host)
+        print(f"helping {name} with a warm start of {len(configs)} trials", flush=True)
+        run_search(f"{name}@{L.host}", trainable, space, ray, points_to_evaluate=configs or None,
+                   evaluated_rewards=rewards or None, seed=1, shared_log=log, **kw)
+        return None
+    best, df = run_search(name, trainable, space, ray, points_to_evaluate=[start], shared_log=log, **kw)
+    out = [(float(df["objective"].max()), best, len(df))]
+    helper_host = L.get_in(["search_helpers", name])
+    if helper_host:
+        hb = ray / f"{name}@{helper_host}" / "best.json"
+        X.wait_for(hb.exists, f"the helper search {name}@{helper_host}")
+        h = json.loads(hb.read_text())
+        out.append((float(h["objective"]), h["config"], len(list((ray / f"{name}@{helper_host}").glob("*/params.json")))))
+    obj, cfg, _ = max(out, key=lambda t: t[0])
+    return cfg, obj, sum(n for *_, n in out)
+
+
+def base_space_of(q: bool) -> dict:
+    return {**X.base_space(), "_quick": q, "_items": ITEMS_FILE, "_gpu_frac": X.TRIAL_GPU_FRACTION,
+            "_fixed": fixed_base(q), "_spec": {"col": X.OBJ_COL}}
+
+
+def stage_base_search(q: bool, L: X.Ledger, ray: Path, helper: bool = False) -> None:
     if L.get("base_a"):
         print("base_search: done", L.get("base_a"))
         return
-    space = {**X.base_space(), "_quick": q, "_items": ITEMS_FILE, "_gpu_frac": X.TRIAL_GPU_FRACTION, "_fixed": fixed_base(q), "_spec": {"col": X.OBJ_COL}}
-    best, df = run_search("base_a", X.benign_trainable, space, ray, points_to_evaluate=[X.BASE_START],
-                          max_t=fixed_base(q)["epochs"], grace=min(4, fixed_base(q)["epochs"]), **search_kw(q))
-    L.put("base_a", {"hp": X._hp(best), "fixed": fixed_base(q), "n_trials": int(len(df)),
-                     "best_objective": float(df["objective"].max())})
-    print("base_search:", L.get("base_a"))
+    ep = fixed_base(q)["epochs"]
+    r = shared_search(L, ray, "base_a", X.benign_trainable, base_space_of(q), X.BASE_START, helper,
+                      max_t=ep, grace=min(4, ep), **search_kw(q))
+    if r is None:
+        return
+    best, obj, n = r
+    L.put("base_a", {"hp": X._hp(best), "fixed": fixed_base(q), "n_trials": int(n), "best_objective": obj})
+    print("base_search:", L.get("base_a"), flush=True)
+
+
+ABLATE_RETRAINS = (("D", "eos", {"eos": True}), ("G", "alpha0.5", {"domain_alpha": 0.5}),
+                   ("G", "alpha1", {"domain_alpha": 1.0}))
+
+
+def ablate_help(q: bool, L: X.Ledger, art: Path) -> None:
+    """Helper side of the ablation: train whichever retrained variants nobody has claimed yet."""
+    X.wait_for(lambda: L.get("base_a"), "the base search result", every=120)
+    if L.get("ablate"):
+        return
+    c = X.ctx(q)
+    a = L.get("base_a")
+    for _, name, extra in ABLATE_RETRAINS:
+        shared_benign(c, art, L, f"train:{art.name}:A_{name}:0", f"A_{name}", X.vae_cfg(a["hp"], **a["fixed"], **extra),
+                      0, X.ScoreSpec(X.OBJ_COL))
 
 
 def stage_ablate(q: bool, L: X.Ledger, art: Path) -> None:
@@ -54,7 +115,7 @@ def stage_ablate(q: bool, L: X.Ledger, art: Path) -> None:
     a = L.get("base_a")
     cfg = X.vae_cfg(a["hp"], **a["fixed"])
     spec = X.ScoreSpec(X.OBJ_COL)
-    A = X.benign_run(c, art, "A", cfg, 0, spec)
+    A = shared_benign(c, art, L, f"train:{art.name}:A:0", "A", cfg, 0, spec)
     y = c.y("val")
     rows = []
 
@@ -88,9 +149,9 @@ def stage_ablate(q: bool, L: X.Ledger, art: Path) -> None:
         bg = torch.from_numpy(c.background(o, False, "val")).to(c.dev)
         for col, v in aggregate(bg, t.lengths, t.host_span, 8, 8, "ngram_").items():
             add("C0", f"order{o}", col, X.metrics(y, v.cpu().numpy()), {"ngram_order": o})
-    for fix, name, extra in (("D", "eos", {"eos": True}), ("G", "alpha0.5", {"domain_alpha": 0.5}),
-                             ("G", "alpha1", {"domain_alpha": 1.0})):                  # D and G: retrained
-        m = X.benign_run(c, art, f"A_{name}", X.vae_cfg(a["hp"], **a["fixed"], **extra), 0, spec)
+    for fix, name, extra in ABLATE_RETRAINS:                                           # D and G: retrained
+        m = shared_benign(c, art, L, f"train:{art.name}:A_{name}:0", f"A_{name}",
+                          X.vae_cfg(a["hp"], **a["fixed"], **extra), 0, spec)
         add(fix, name, X.OBJ_COL, X.metrics(y, X.score_split(c, m, "val")[X.OBJ_COL].to_numpy()), extra)
     bc = [r for r in rows if r["fix"] in ("B", "C")]
     best_bc = max(bc, key=lambda r: r["objective"])
@@ -127,18 +188,24 @@ def decide_stack(L: X.Ledger) -> dict:
     return {"fixed": fixed, "spec": {"col": col, "fusion": bool(fuse["objective"] - plain > X.GAIN)}}
 
 
-def stage_stack(q: bool, L: X.Ledger, ray: Path) -> None:
-    from src.tune import run_search
+def stage_stack(q: bool, L: X.Ledger, ray: Path, helper: bool = False) -> None:
+    if helper:
+        X.wait_for(lambda: L.get("ablate"), "the ablation table", every=120)
     if L.get("stack"):
         print("stack: done", L.get("stack"))
         return
     d = decide_stack(L)
-    print("stack decision:", d)
-    space = {**X.base_space(), "_quick": q, "_items": ITEMS_FILE, "_gpu_frac": X.TRIAL_GPU_FRACTION, "_fixed": d["fixed"], "_spec": d["spec"]}
-    best, df = run_search("stack", X.benign_trainable, space, ray, points_to_evaluate=[L.get("base_a")["hp"]],
-                          max_t=d["fixed"]["epochs"], grace=min(4, d["fixed"]["epochs"]), **search_kw(q))
-    L.put("stack", {**d, "hp": X._hp(best), "n_trials": int(len(df)), "best_objective": float(df["objective"].max())})
-    print("stack:", L.get("stack"))
+    print("stack decision:", d, flush=True)
+    space = {**X.base_space(), "_quick": q, "_items": ITEMS_FILE, "_gpu_frac": X.TRIAL_GPU_FRACTION,
+             "_fixed": d["fixed"], "_spec": d["spec"]}
+    ep = d["fixed"]["epochs"]
+    r = shared_search(L, ray, "stack", X.benign_trainable, space, L.get("base_a")["hp"], helper,
+                      max_t=ep, grace=min(4, ep), **search_kw(q))
+    if r is None:
+        return
+    best, obj, n = r
+    L.put("stack", {**d, "hp": X._hp(best), "n_trials": int(n), "best_objective": obj})
+    print("stack:", L.get("stack"), flush=True)
 
 
 def stack_cfg(L: X.Ledger):
@@ -288,21 +355,19 @@ def main() -> None:
     q = a.quick
     res, art, ray = X.dirs(q)
     L = X.Ledger(res / "ledger.json")
-    stages = {"all": ["base_search", "ablate", "stack", "semi", "final", "resplit"],
-              "worker": ["semi", "final", "resplit"]}.get(a.stage, [a.stage])
-    if a.stage == "worker":                          # second Spark: help from the semi-supervised stage onwards
-        X.wait_for(lambda: L.get("stack"), "the stack search to finish", every=300)
+    helper = a.stage == "worker"                     # second Spark: helps every stage through the shared ledger
+    stages = ["base_search", "ablate", "stack", "semi", "final", "resplit"] if a.stage in ("all", "worker") else [a.stage]
     for s in stages:
         print(f"===== {s}", flush=True)
         if s == "resplit" and not (ROOT / "data" / "processed" / RESPLIT_FILE).exists():
             from src.prepare_data import run_resplit
             run_resplit(ROOT)
         if s == "base_search":
-            stage_base_search(q, L, ray)
+            stage_base_search(q, L, ray, helper)
         elif s == "ablate":
-            stage_ablate(q, L, art)
+            ablate_help(q, L, art) if helper else stage_ablate(q, L, art)
         elif s == "stack":
-            stage_stack(q, L, ray)
+            stage_stack(q, L, ray, helper)
         elif s == "semi":
             stage_semi(q, L, art, ray)
         elif s == "final":
