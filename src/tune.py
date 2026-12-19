@@ -112,6 +112,9 @@ def run_search(name: str, trainable: Callable[[dict], None], space: dict, storag
     storage = Path(storage).resolve()
     storage.mkdir(parents=True, exist_ok=True)      # both Sparks share it over NFS; Ray's own create races there
     path = storage / name
+    # Ray restores the stopper from its checkpoint but the callback from run_config, so after a restart they are
+    # two objects; a file-backed history keeps them (and both Sparks) on one stopping rule.
+    shared_log = shared_log or storage / f"{name}.plateau.jsonl"
     if not ray.is_initialized():
         ray.init(num_gpus=1, runtime_env={"env_vars": {"PYTHONPATH": str(Path(__file__).resolve().parents[1])}})
     trainable = tune.with_resources(trainable, {"gpu": gpu_per_trial, "cpu": 2})
