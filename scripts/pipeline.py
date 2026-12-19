@@ -201,7 +201,8 @@ def stage_stack(q: bool, L: X.Ledger, ray: Path, helper: bool = False) -> None:
     ep = d["fixed"]["epochs"]
     r = shared_search(L, ray, "stack", X.benign_trainable, space, L.get("base_a")["hp"], helper,
                       max_t=ep, grace=min(4, ep), **search_kw(q))
-    if r is None:
+    if r is None:                                    # the helper's search can end before waffle writes the result
+        X.wait_for(lambda: L.get("stack"), "the stack result", every=60)
         return
     best, obj, n = r
     L.put("stack", {**d, "hp": X._hp(best), "n_trials": int(n), "best_objective": obj})
@@ -265,9 +266,10 @@ def _quiet(*_a, **_k):
     return None
 
 
-def run_final(c: X.Ctx, res: Path, art: Path, L: X.Ledger, q: bool, seeds=SEEDS) -> None:
+def run_final(c: X.Ctx, res: Path, art: Path, L: X.Ledger, q: bool, seeds=SEEDS, independent_only: bool = False) -> None:
     """Every finalist on every seed: validation and test scores written to `res`, then domain-bootstrap test metrics.
-    Both Sparks run this; each unit (model x seed) goes to whichever claims it first."""
+    Both Sparks run this; each unit (model x seed) goes to whichever claims it first.
+    independent_only: run just the units that need neither the stack model nor the semi results, then return."""
     from src.analysis import Analysis
     from src.m2 import score_m2
     from src.runner import run_floors, run_supervised, run_url_vae
@@ -297,6 +299,15 @@ def run_final(c: X.Ctx, res: Path, art: Path, L: X.Ledger, q: bool, seeds=SEEDS)
                        seeds, model_name="orig_ref", log=_quiet)
         L.mark_done(f"{tag}:orig")
     a = L.get("base_a")
+    if independent_only:
+        for seed in seeds:
+            unit = f"{tag}:A:{seed}"
+            if not L.done(unit) and L.claim(unit):
+                cfg, spec = X.vae_cfg(a["hp"], **a["fixed"]), X.ScoreSpec(X.OBJ_COL)
+                model = shared_benign(c, art, L, f"train:{art.name}:A:{seed}", "A", cfg, seed, spec)
+                X.save_benign_scores(c, res, "A", seed, model, spec)
+                L.mark_done(unit)
+        return
     scfg, sspec = stack_cfg(L)
     for seed in seeds:
         for name, cfg, spec in (("A", X.vae_cfg(a["hp"], **a["fixed"]), X.ScoreSpec(X.OBJ_COL)), ("stack", scfg, sspec)):
@@ -369,6 +380,9 @@ def main() -> None:
         elif s == "stack":
             stage_stack(q, L, ray, helper)
         elif s == "semi":
+            if helper and not (art / "stack" / "seed0" / "model.pt").exists():
+                # the stack model is still training on waffle: do the final-table work that doesn't need it
+                run_final(X.ctx(q), res / "final", art, L, q, independent_only=True)
             stage_semi(q, L, art, ray)
         elif s == "final":
             run_final(X.ctx(q), res / "final", art, L, q)
