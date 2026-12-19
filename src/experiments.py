@@ -486,6 +486,17 @@ def semi_spaces():
 
 
 SEMI_TRAINABLES = {"S2": s2_trainable, "S3": s3_trainable, "S4": s4_trainable, "ref": ref_trainable}
+
+
+def ray_trainable(fn):
+    """The semi trainables return (model, last) for the final stage; Ray errors any trial whose function returns
+    something other than a number or dict, and an errored trial never counts toward the plateau rule."""
+    @functools.wraps(fn)
+    def run(config: dict) -> None:
+        fn(config)
+    return run
+
+
 # ASHA only helps where a trainable reports every epoch
 SEMI_MAX_T = {"S2": 30, "S3": 20, "S4": 1, "ref": 1}
 

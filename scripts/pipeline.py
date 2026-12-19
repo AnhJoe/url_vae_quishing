@@ -253,7 +253,8 @@ def stage_semi(q: bool, L: X.Ledger, art: Path, ray: Path) -> None:
             space = {**X.semi_spaces()[M], "_quick": q, "_items": ITEMS_FILE, "_gpu_frac": X.TRIAL_GPU_FRACTION,
                      "_budget": bk, "_sample_seed": 0, "_benign_dir": ben_dir}
             mt = 1 if q and X.SEMI_MAX_T[M] > 1 else X.SEMI_MAX_T[M]
-            best, df = run_search(f"{M}_{bk}", X.SEMI_TRAINABLES[M], space, ray, max_t=mt, grace=min(3, mt),
+            best, df = run_search(f"{M}_{bk}", X.ray_trainable(X.SEMI_TRAINABLES[M]), space, ray, max_t=mt,
+                                  grace=min(3, mt),
                                   **search_kw(q))
             res = {"hp": X._hp(best), "n_trials": int(len(df)), "best_objective": float(df["objective"].max()),
                    "host": L.host}
