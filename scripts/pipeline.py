@@ -25,6 +25,9 @@ from src.scores import aggregate  # noqa: E402
 SEEDS = (0, 1, 2)
 
 
+SEMI_WINDOW = 20  # semi spaces have 2-4 hyperparameters, so they plateau sooner than the 10-D benign search
+
+
 def search_kw(quick: bool) -> dict:
     return ({"window": 2, "delta": 10.0, "max_trials": 2} if quick else {}) | {"concurrency": 2, "gpu_per_trial": 0.5}
 
@@ -255,7 +258,7 @@ def stage_semi(q: bool, L: X.Ledger, art: Path, ray: Path) -> None:
             mt = 1 if q and X.SEMI_MAX_T[M] > 1 else X.SEMI_MAX_T[M]
             best, df = run_search(f"{M}_{bk}", X.ray_trainable(X.SEMI_TRAINABLES[M]), space, ray, max_t=mt,
                                   grace=min(3, mt),
-                                  **search_kw(q))
+                                  **({"window": SEMI_WINDOW} | search_kw(q)))
             res = {"hp": X._hp(best), "n_trials": int(len(df)), "best_objective": float(df["objective"].max()),
                    "host": L.host}
         L.put_in(["semi", M, bk], res)

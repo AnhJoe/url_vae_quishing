@@ -96,8 +96,10 @@ class PlateauStopper(tune.Stopper, tune.Callback):
         self._complete(trial.trial_id)
 
     def stop_all(self):
+        # A restored search unpickles its original window; run_search's current one wins (PLATEAU_WINDOW).
+        window = int(os.environ.get("PLATEAU_WINDOW", self.window))
         h = self.history()
-        return len(h) >= self.window and h[-1] - h[-self.window] < self.delta
+        return len(h) >= window and h[-1] - h[-window] < self.delta
 
 
 def run_search(name: str, trainable: Callable[[dict], None], space: dict, storage: Path | str,
@@ -133,10 +135,12 @@ def run_search(name: str, trainable: Callable[[dict], None], space: dict, storag
         )
     if shared_log:
         os.environ["PLATEAU_SHARED_LOG"] = str(shared_log)
+    os.environ["PLATEAU_WINDOW"] = str(window)
     try:
         results = tuner.fit()
     finally:
         os.environ.pop("PLATEAU_SHARED_LOG", None)
+        os.environ.pop("PLATEAU_WINDOW", None)
     frame = results.get_dataframe(filter_metric=metric, filter_mode=mode)
     reported = set(frame.get("trial_id", []))
     missing = [{"trial_id": result.metrics.get("trial_id"), "logdir": result.path, metric: math.nan,
