@@ -236,7 +236,7 @@ def shared_benign(c: X.Ctx, art: Path, L: X.Ledger, unit: str, name: str, cfg, s
 SEMI_METHODS = ("S1", "S2", "S3", "S4", "ref")
 
 
-def stage_semi(q: bool, L: X.Ledger, art: Path, ray: Path) -> None:
+def stage_semi(q: bool, L: X.Ledger, art: Path, ray: Path, helper: bool = False) -> None:
     """One search per (method, budget). Both Sparks run this stage and split the searches by claims in the ledger."""
     from src.tune import run_search
     c = X.ctx(q)
@@ -263,7 +263,8 @@ def stage_semi(q: bool, L: X.Ledger, art: Path, ray: Path) -> None:
                    "host": L.host}
         L.put_in(["semi", M, bk], res)
         print(f"semi {M} budget {bk}: {res}", flush=True)
-    X.wait_for(lambda: all(L.get_in(["semi", M, bk]) for M, bk in todo), "the remaining semi-supervised searches")
+    if not helper:                                   # the helper moves on to the final stage, which waits per unit
+        X.wait_for(lambda: all(L.get_in(["semi", M, bk]) for M, bk in todo), "the remaining semi-supervised searches")
 
 
 def _quiet(*_a, **_k):
@@ -320,38 +321,45 @@ def run_final(c: X.Ctx, res: Path, art: Path, L: X.Ledger, q: bool, seeds=SEEDS,
                 model = shared_benign(c, art, L, f"train:{art.name}:{name}:{seed}", name, cfg, seed, spec)
                 X.save_benign_scores(c, res, name, seed, model, spec)
                 L.mark_done(unit)
-        ben_dir = art / "stack" / f"seed{seed}"
-        for bk in budgets(q):
-            for M in SEMI_METHODS:
-                name, unit = f"{M}_{bk}", f"{tag}:{M}_{bk}:{seed}"
-                if not take(unit):
-                    continue
-                X.wait_for((ben_dir / "model.pt").exists, f"stack seed {seed}")
-                ben = X.load_vae(ben_dir, c.dev)
-                if M == "S1":
-                    st, Xf = X.s1_fit(c, ben, bk, seed, seed)
-                    save(name, seed, {k: st.score(Xf(k)) for k in ("val", "test")})
-                    L.mark_done(unit)
-                    continue
-                config = {**L.get_in(["semi", M, bk])["hp"], "_quick": q, "_items": c.items_file, "_budget": bk,
-                          "_sample_seed": seed, "_seed": seed, "_benign_dir": str(ben_dir)}
-                model, last = X.SEMI_TRAINABLES[M](config, report=_quiet)
-                out = {}
-                for k in ("val", "test"):
-                    if M == "S2":
-                        gr = generative_ratio(X.score_split(c, ben, k), score_vae(model, c.T(k), c.dev))
-                        out[k] = gr[last["col"]].to_numpy()
-                    elif M == "S3":
-                        out[k] = X.score_split(c, model, k)[last["col"]].to_numpy()
-                    elif M == "S4":
-                        out[k] = score_m2(model, c.T(k), c.dev)
-                    else:
-                        out[k] = score_classifier(model, c.T(k), c.dev)
-                save(name, seed, out)
+    # Semi units whose search is still running wait for a second pass, so the other units can start meanwhile.
+    todo = [(seed, bk, M) for seed in seeds for bk in budgets(q) for M in SEMI_METHODS]
+    for second_pass in (False, True):
+        if second_pass:
+            X.wait_for(lambda: all(M == "S1" or L.get_in(["semi", M, bk]) for _, bk, M in todo),
+                       "the remaining semi-supervised searches")
+        for seed, bk, M in todo:
+            ben_dir = art / "stack" / f"seed{seed}"
+            name, unit = f"{M}_{bk}", f"{tag}:{M}_{bk}:{seed}"
+            if M != "S1" and not L.get_in(["semi", M, bk]):
+                continue
+            if not take(unit):
+                continue
+            X.wait_for((ben_dir / "model.pt").exists, f"stack seed {seed}")
+            ben = X.load_vae(ben_dir, c.dev)
+            if M == "S1":
+                st, Xf = X.s1_fit(c, ben, bk, seed, seed)
+                save(name, seed, {k: st.score(Xf(k)) for k in ("val", "test")})
                 L.mark_done(unit)
-                print(f"{tag} {name} seed {seed}: capped-val objective {last['objective']:.4f}", flush=True)
-                del model
-                torch.cuda.empty_cache()
+                continue
+            config = {**L.get_in(["semi", M, bk])["hp"], "_quick": q, "_items": c.items_file, "_budget": bk,
+                      "_sample_seed": seed, "_seed": seed, "_benign_dir": str(ben_dir)}
+            model, last = X.SEMI_TRAINABLES[M](config, report=_quiet)
+            out = {}
+            for k in ("val", "test"):
+                if M == "S2":
+                    gr = generative_ratio(X.score_split(c, ben, k), score_vae(model, c.T(k), c.dev))
+                    out[k] = gr[last["col"]].to_numpy()
+                elif M == "S3":
+                    out[k] = X.score_split(c, model, k)[last["col"]].to_numpy()
+                elif M == "S4":
+                    out[k] = score_m2(model, c.T(k), c.dev)
+                else:
+                    out[k] = score_classifier(model, c.T(k), c.dev)
+            save(name, seed, out)
+            L.mark_done(unit)
+            print(f"{tag} {name} seed {seed}: capped-val objective {last['objective']:.4f}", flush=True)
+            del model
+            torch.cuda.empty_cache()
     X.wait_for(lambda: all(L.done(u) for u in units), f"the remaining {tag} runs")
     if not L.claim(f"{tag}:analysis"):
         return
@@ -387,7 +395,7 @@ def main() -> None:
             if helper and not (art / "stack" / "seed0" / "model.pt").exists():
                 # the stack model is still training on waffle: do the final-table work that doesn't need it
                 run_final(X.ctx(q), res / "final", art, L, q, independent_only=True)
-            stage_semi(q, L, art, ray)
+            stage_semi(q, L, art, ray, helper)
         elif s == "final":
             run_final(X.ctx(q), res / "final", art, L, q)
         else:
