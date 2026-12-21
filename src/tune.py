@@ -91,6 +91,10 @@ class PlateauStopper(tune.Stopper, tune.Callback):
         if h:
             print(f"PlateauStopper: {len(h)} finished trials in the window history, best {sign * h[-1]:.4f}", flush=True)
 
+    def on_trial_result(self, iteration, trials, trial, result, **info):
+        # After a restore the callback and the stopper are separate copies; this copy needs the results as well.
+        self(trial.trial_id, result)
+
     def on_trial_complete(self, iteration, trials, trial, **info):
         # ASHA marks pruned trials done after the stopper sees their final report.
         self._complete(trial.trial_id)
