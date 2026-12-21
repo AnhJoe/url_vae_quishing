@@ -107,3 +107,8 @@ envs/
 *.conda
 *.conda-lock
 /.quarto/
+
+# Ablation study: Ray Tune trial state and run logs
+data/ray/
+data/dl/
+logs/

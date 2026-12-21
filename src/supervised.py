@@ -46,11 +46,15 @@ class SupervisedConfig:
     lr: float = 1e-3
     grad_clip: float = 5.0
     bucket_batches: int = 50     # batches of similar URL length (see nn_common.epoch_batches). 0 = random batches
+    layers: int = 1
+    pos_weight: float = 1.0
+    weight_decay: float = 0.0
+    patience: int = 0
 
     @classmethod
     def matching(cls, vae: VAEConfig, **overrides) -> "SupervisedConfig":
         """A reference whose encoder has exactly the sizes of the VAE encoder `vae`."""
-        return cls(emb_dim=vae.emb_dim, hidden=vae.hidden, bidirectional=vae.bidirectional, **overrides)
+        return cls(emb_dim=vae.emb_dim, hidden=vae.hidden, bidirectional=vae.bidirectional, layers=vae.layers, **overrides)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -66,7 +70,7 @@ class URLClassifier(nn.Module):
     def __init__(self, cfg: SupervisedConfig):
         super().__init__()
         self.cfg = cfg
-        self.encoder = CharGRUEncoder(cfg.emb_dim, cfg.hidden, cfg.bidirectional)
+        self.encoder = CharGRUEncoder(cfg.emb_dim, cfg.hidden, cfg.bidirectional, cfg.layers)
         self.head = nn.Linear(self.encoder.out_dim, 1)
 
     def forward(self, ids: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
@@ -94,14 +98,15 @@ def score_classifier(model: URLClassifier, data: Tensors, device: torch.device) 
 
 
 def train_classifier(train: Tensors, validation: Tensors, cfg: SupervisedConfig, seed: int, device: torch.device,
-                     log=print):
+                     log=print, report=None):
     """Fit the reference on `train` (benign and malicious train URLs) and keep the epoch with the lowest validation loss.
 
     Returns (model with the best weights, history DataFrame with train and validation cross-entropy per epoch).
     """
     set_seed(seed)
     model = URLClassifier(cfg).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    pos_weight = torch.tensor(cfg.pos_weight, device=device)
     y_train = torch.from_numpy(train.labels.astype("float32")).to(device)
     y_val = validation.labels.astype("float64")
     n = len(train)
@@ -116,20 +121,27 @@ def train_classifier(train: Tensors, validation: Tensors, cfg: SupervisedConfig,
         for idx in epoch_batches(lengths, cfg.batch_size, gen, cfg.bucket_batches):
             sel = torch.from_numpy(idx).to(device)
             lens = train.lengths[sel]
-            loss = F.binary_cross_entropy_with_logits(model(trim(train.ids[sel], lens), lens), y_train[sel])
+            loss = F.binary_cross_entropy_with_logits(model(trim(train.ids[sel], lens), lens), y_train[sel],
+                                                     pos_weight=pos_weight)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip, error_if_nonfinite=True)   # stop at once on NaN or inf
             opt.step()
             loss_sum += float(loss.detach()) * len(idx)
         z = logits_of(model, validation, device)
-        val_loss = float(np.mean(np.logaddexp(0.0, z) - y_val * z))              # stable binary cross-entropy
-        rows.append({"epoch": epoch, "train_bce": loss_sum / n, "val_bce": val_loss, "seconds": time.time() - t0})
+        val_loss = float(np.mean(np.logaddexp(0.0, z) - y_val * z
+                                 + (cfg.pos_weight - 1.0) * y_val * np.logaddexp(0.0, -z)))
+        row = {"epoch": epoch, "train_bce": loss_sum / n, "val_bce": val_loss, "seconds": time.time() - t0}
+        rows.append(row)
         if val_loss < best:
             best, best_epoch = val_loss, epoch
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
         log(f"  epoch {epoch:2d}/{cfg.epochs}  train BCE {rows[-1]['train_bce']:.4f}  val BCE {val_loss:.4f}"
             f"{'  (best)' if best_epoch == epoch else ''}  {rows[-1]['seconds']:.0f}s")
+        if report is not None:
+            report(row)
+        if cfg.patience > 0 and epoch - best_epoch >= cfg.patience:
+            break
     model.load_state_dict(best_state)
     history = pd.DataFrame(rows)
     history["best"] = history["epoch"] == best_epoch

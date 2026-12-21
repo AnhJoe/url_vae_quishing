@@ -163,6 +163,16 @@ def flagged_share(scores, threshold: float) -> float:
     return float((s > threshold).mean()) if len(s) else float("nan")
 
 
+def val_metrics(y, score, fpr: float = 0.01) -> dict:
+    """Validation-only objective, with the threshold fitted on benign validation rows."""
+    y = np.asarray(y)
+    score = np.asarray(score, dtype=float)
+    area = auroc(y, score)
+    threshold = threshold_at_fpr(score[y == 0], fpr)
+    recall = flagged_share(score[y == 1], threshold)
+    return {"auroc": area, "recall": recall, "objective": recall + 0.01 * area}
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # One run (one model, score type and seed)
 # ----------------------------------------------------------------------------------------------------------------------
